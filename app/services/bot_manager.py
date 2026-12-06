@@ -5,8 +5,11 @@ from dataclasses import dataclass, field
 from aiohttp import web
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.middlewares.base import BaseRequestMiddleware
+from aiogram.exceptions import TelegramConflictError, TelegramUnauthorizedError
 from aiogram.fsm.storage.base import DefaultKeyBuilder
 from aiogram.fsm.storage.redis import RedisStorage
+from aiogram.methods import GetUpdates
 from redis.asyncio import Redis
 
 from app.core.config import Settings
@@ -39,6 +42,48 @@ class ChildBotInstance:
     username: str = ""
 
 
+class _PollingGuardMiddleware(BaseRequestMiddleware):
+    """Stops child-bot polling when token is unauthorized or persistently conflicted."""
+
+    def __init__(self, manager: "BotManager", bot_id: int, max_conflicts: int = 10) -> None:
+        self._manager = manager
+        self._bot_id = bot_id
+        self._max_conflicts = max_conflicts
+        self._conflict_count = 0
+        self._triggered = False
+
+    async def __call__(self, make_request, bot, method):
+        try:
+            result = await make_request(bot, method)
+            if isinstance(method, GetUpdates):
+                self._conflict_count = 0
+            return result
+        except TelegramUnauthorizedError as e:
+            if not self._triggered:
+                self._triggered = True
+                asyncio.create_task(
+                    self._manager._handle_dead_bot(
+                        self._bot_id,
+                        reason="unauthorized",
+                        error=str(e),
+                    )
+                )
+            raise
+        except TelegramConflictError as e:
+            if isinstance(method, GetUpdates):
+                self._conflict_count += 1
+                if self._conflict_count >= self._max_conflicts and not self._triggered:
+                    self._triggered = True
+                    asyncio.create_task(
+                        self._manager._handle_dead_bot(
+                            self._bot_id,
+                            reason="conflict",
+                            error=str(e),
+                        )
+                    )
+            raise
+
+
 class BotManager:
     """Manages lifecycle of all registered child (contact) bots."""
 
@@ -67,6 +112,7 @@ class BotManager:
         self._entitlement = entitlement
         self._master_bot: Bot | None = None
         self._instances: dict[int, ChildBotInstance] = {}
+        self._stopping_dead: set[int] = set()
         self._web_app: web.Application | None = None
         self._relay = RelayService(bot_repo, user_repo, msg_map_repo)
 
@@ -98,6 +144,27 @@ class BotManager:
         for bot_doc in bots:
             try:
                 await self.start_bot(bot_doc)
+            except TelegramUnauthorizedError as e:
+                logger.warning(
+                    "Disconnecting unauthorized bot %s (@%s): %s",
+                    bot_doc.get("bot_id"),
+                    bot_doc.get("username"),
+                    e,
+                )
+                await self._bot_repo.update(
+                    bot_doc["bot_id"],
+                    status="disconnected",
+                    disconnect_reason="unauthorized",
+                )
+                await self._owner_alerts.notify_once(
+                    self._master_bot,
+                    bot_doc["owner_id"],
+                    bot_doc["bot_id"],
+                    bot_doc.get("username") or "bot",
+                    "unauthorized",
+                    "Your bot token was revoked or became unauthorized. "
+                    "It has been disconnected; reconnect with a valid token from /mybots.",
+                )
             except Exception as e:
                 logger.error("Failed to start bot %s: %s", bot_doc.get("username"), e)
                 await self._owner_alerts.notify_once(
@@ -117,6 +184,7 @@ class BotManager:
         token = decrypt_token(bot_doc["token_encrypted"], self._settings.token_encryption_key)
         # No default parse_mode — avoids breaking media captions on send_copy/send_photo
         bot = Bot(token=token, default=DefaultBotProperties())
+        bot.session.middleware(_PollingGuardMiddleware(self, bot_id))
         try:
             me = await bot.get_me()
         except Exception:
@@ -209,6 +277,45 @@ class BotManager:
                     f"Your bot polling loop stopped: {e}",
                 )
 
+    async def _handle_dead_bot(self, bot_id: int, reason: str, error: str) -> None:
+        if bot_id in self._stopping_dead:
+            return
+        self._stopping_dead.add(bot_id)
+        try:
+            logger.warning(
+                "Stopping child bot %s due to %s: %s",
+                bot_id,
+                reason,
+                error,
+            )
+            await self._bot_repo.update(
+                bot_id,
+                status="disconnected",
+                disconnect_reason=reason,
+            )
+            bot_doc = await self._bot_repo.get_by_id(bot_id)
+            if bot_doc:
+                msg = (
+                    "Your bot token was revoked or became unauthorized. Polling has been stopped. "
+                    "Please reconnect with a valid token from /mybots."
+                    if reason == "unauthorized"
+                    else "Your bot token is already polling on another server (Telegram conflict). "
+                    "Polling was stopped here; reconnect from /mybots if needed."
+                )
+                await self._owner_alerts.notify_once(
+                    self._master_bot,
+                    bot_doc["owner_id"],
+                    bot_id,
+                    bot_doc.get("username") or "bot",
+                    reason,
+                    msg,
+                )
+            await self.stop_bot(bot_id)
+        except Exception as exc:
+            logger.error("Failed handling dead bot %s: %s", bot_id, exc)
+        finally:
+            self._stopping_dead.discard(bot_id)
+
     async def stop_bot(self, bot_id: int) -> None:
         instance = self._instances.pop(bot_id, None)
         if not instance:
@@ -219,7 +326,10 @@ class BotManager:
                 await instance.task
             except asyncio.CancelledError:
                 pass
-        await instance.bot.delete_webhook(drop_pending_updates=False)
+        try:
+            await instance.bot.delete_webhook(drop_pending_updates=False)
+        except Exception:
+            pass
         await instance.bot.session.close()
         logger.info("Stopped child bot %s", bot_id)
 
